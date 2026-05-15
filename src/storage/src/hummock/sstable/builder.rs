@@ -1353,6 +1353,23 @@ pub(super) mod tests {
             .sstable(&sst_info, &mut StoreLocalStatistic::default())
             .await
             .unwrap();
+        assert!(table.filter_reader.is_block_based_filter());
+        assert!(table.filter_reader.get_block_raw_filter(0).is_empty());
+
+        let first_table_2_block_idx = table
+            .meta
+            .block_metas
+            .iter()
+            .position(|block_meta| {
+                FullKey::decode(&block_meta.smallest_key).user_key.table_id == TableId::new(2)
+            })
+            .expect("table 2 should have at least one block");
+        assert!(
+            !table
+                .filter_reader
+                .get_block_raw_filter(first_table_2_block_idx)
+                .is_empty()
+        );
         let mut table_key = VirtualNode::ZERO.to_be_bytes().to_vec();
         for idx in 0..key_count {
             table_key.resize(VirtualNode::SIZE, 0);

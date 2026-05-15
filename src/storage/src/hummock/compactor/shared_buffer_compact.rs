@@ -173,7 +173,13 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
         ret
     });
 
-    let total_key_count = payload.iter().map(|imm| imm.key_count()).sum::<usize>();
+    // Immutable memtables are single-table, so shared-buffer compaction can use
+    // the exact key count that may contribute filter keys.
+    let filter_key_count = payload
+        .iter()
+        .filter(|imm| compaction_catalog_agent_ref.may_have_filter_key(imm.table_id))
+        .map(|imm| imm.key_count())
+        .sum::<usize>();
     let (splits, sub_compaction_sstable_size, table_vnode_partition) =
         generate_splits(&payload, &existing_table_ids, context.storage_opts.as_ref());
     let parallelism = splits.len();
@@ -184,7 +190,7 @@ async fn compact_shared_buffer<const IS_NEW_VALUE: bool>(
     // Use None to apply the default threshold since shared buffer flush doesn't have a CompactTask.
     let use_block_based_filter =
         risingwave_hummock_sdk::filter_utils::is_kv_count_too_large_for_xor16(
-            total_key_count as u64,
+            filter_key_count as u64,
             None,
         );
 

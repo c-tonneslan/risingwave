@@ -80,6 +80,7 @@ impl CompactorRunner {
         context: CompactorContext,
         task: CompactTask,
         object_id_getter: Arc<dyn GetObjectId>,
+        use_block_based_filter: bool,
     ) -> Self {
         let mut options: SstableBuilderOptions = context.storage_opts.as_ref().into();
         options.compression_algorithm = match task.compression_algorithm {
@@ -90,7 +91,6 @@ impl CompactorRunner {
 
         options.capacity = estimate_task_output_capacity(context.clone(), &task);
         options.max_vnode_key_range_bytes = task.effective_max_vnode_key_range_bytes();
-        let use_block_based_filter = task.should_use_block_based_filter();
 
         let key_range = KeyRange {
             left: task.splits[split_index].left.clone(),
@@ -310,6 +310,28 @@ pub fn partition_overlapping_sstable_infos(
     groups.into_iter().map(|group| group.ssts).collect_vec()
 }
 
+fn should_use_block_based_filter(
+    compact_task: &CompactTask,
+    compaction_catalog_agent_ref: &CompactionCatalogAgentRef,
+) -> bool {
+    // SST metadata does not track per-table key counts, so mixed-table SSTs are
+    // counted conservatively if any table in the SST may write filter keys.
+    let filter_key_count = compact_task
+        .read_input_ssts()
+        .filter(|sst| {
+            sst.table_ids
+                .iter()
+                .any(|table_id| compaction_catalog_agent_ref.may_have_filter_key(*table_id))
+        })
+        .map(|sst| sst.total_key_count)
+        .sum::<u64>();
+
+    risingwave_hummock_sdk::filter_utils::is_kv_count_too_large_for_xor16(
+        filter_key_count,
+        compact_task.max_kv_count_for_xor16,
+    )
+}
+
 /// Handles a compaction task and reports its status to hummock manager.
 /// Always return `Ok` and let hummock manager handle errors.
 pub async fn compact_with_agent(
@@ -478,6 +500,7 @@ pub async fn compact_with_agent(
             compactor_context.clone(),
             compact_task.clone(),
             object_id_getter.clone(),
+            should_use_block_based_filter(&compact_task, &compaction_catalog_agent_ref),
         );
         let task_progress = task_progress_guard.progress.clone();
         let runner = async move {
@@ -881,9 +904,23 @@ where
 
 #[cfg(test)]
 pub mod tests {
-    use risingwave_hummock_sdk::can_concat;
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use crate::hummock::compactor::compactor_runner::partition_overlapping_sstable_infos;
+    use risingwave_common::catalog::TableId;
+    use risingwave_common::hash::VirtualNode;
+    use risingwave_hummock_sdk::can_concat;
+    use risingwave_hummock_sdk::compact_task::CompactTask;
+    use risingwave_hummock_sdk::level::InputLevel;
+    use risingwave_hummock_sdk::sstable_info::{SstableInfo, SstableInfoInner};
+
+    use crate::compaction_catalog_manager::{
+        CompactionCatalogAgent, DummyFilterKeyExtractor, FilterKeyExtractorImpl,
+        FullKeyFilterKeyExtractor, MultiFilterKeyExtractor,
+    };
+    use crate::hummock::compactor::compactor_runner::{
+        partition_overlapping_sstable_infos, should_use_block_based_filter,
+    };
     use crate::hummock::iterator::test_utils::mock_sstable_store;
     use crate::hummock::test_utils::{
         default_builder_opt_for_test, gen_test_sstable_info, test_key_of, test_value_of,
@@ -913,5 +950,71 @@ pub mod tests {
         for ssts in table_infos {
             assert!(can_concat(&ssts));
         }
+    }
+
+    #[test]
+    fn test_should_use_block_based_filter_counts_filter_keys() {
+        let task_with_tables = |table_ids: Vec<TableId>| CompactTask {
+            input_ssts: vec![InputLevel {
+                table_infos: vec![SstableInfo::from(SstableInfoInner {
+                    table_ids,
+                    total_key_count: 100,
+                    ..Default::default()
+                })],
+                ..Default::default()
+            }],
+            max_kv_count_for_xor16: Some(10),
+            ..Default::default()
+        };
+
+        assert!(!should_use_block_based_filter(
+            &task_with_tables(vec![TableId::new(1)]),
+            &Arc::new(CompactionCatalogAgent::dummy())
+        ));
+        assert!(should_use_block_based_filter(
+            &task_with_tables(vec![TableId::new(1)]),
+            &CompactionCatalogAgent::for_test(vec![1])
+        ));
+
+        let mut filter = MultiFilterKeyExtractor::default();
+        filter.register(
+            1.into(),
+            FilterKeyExtractorImpl::Dummy(DummyFilterKeyExtractor),
+        );
+        filter.register(
+            2.into(),
+            FilterKeyExtractorImpl::FullKey(FullKeyFilterKeyExtractor),
+        );
+        filter.register(
+            3.into(),
+            FilterKeyExtractorImpl::Dummy(DummyFilterKeyExtractor),
+        );
+        let table_id_to_vnode = HashMap::from_iter([
+            (TableId::new(1), VirtualNode::COUNT_FOR_TEST),
+            (TableId::new(2), VirtualNode::COUNT_FOR_TEST),
+            (TableId::new(3), VirtualNode::COUNT_FOR_TEST),
+        ]);
+        let table_id_to_watermark_serde = HashMap::from_iter([
+            (TableId::new(1), None),
+            (TableId::new(2), None),
+            (TableId::new(3), None),
+        ]);
+        let agent = Arc::new(CompactionCatalogAgent::new(
+            FilterKeyExtractorImpl::Multi(filter),
+            table_id_to_vnode,
+            table_id_to_watermark_serde,
+            HashMap::default(),
+        ));
+
+        // Non-contiguous all-no-filter table IDs should not trigger block-based filters.
+        assert!(!should_use_block_based_filter(
+            &task_with_tables(vec![TableId::new(1), TableId::new(3)]),
+            &agent
+        ));
+        // Mixed-table SSTs are counted conservatively if any table may write filter keys.
+        assert!(should_use_block_based_filter(
+            &task_with_tables(vec![TableId::new(1), TableId::new(2)]),
+            &agent
+        ));
     }
 }

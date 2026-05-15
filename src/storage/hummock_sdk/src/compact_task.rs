@@ -233,17 +233,6 @@ impl CompactTask {
         )
     }
 
-    /// Determines whether to use block-based filter for this compaction task.
-    /// Returns true if the total key count exceeds the configured threshold.
-    pub fn should_use_block_based_filter(&self) -> bool {
-        let kv_count = self
-            .read_input_ssts()
-            .map(|sst| sst.total_key_count)
-            .sum::<u64>();
-
-        crate::filter_utils::is_kv_count_too_large_for_xor16(kv_count, self.max_kv_count_for_xor16)
-    }
-
     /// Returns the effective vnode key-range hint limit (in bytes) for this compaction task.
     ///
     /// The hint is only meaningful when all input SSTs belong to a single table.
@@ -696,7 +685,6 @@ mod tests {
 
         assert!(!task.contains_range_tombstone());
         assert!(!task.contains_split_sst());
-        assert!(!task.should_use_block_based_filter());
 
         let task = CompactTask {
             input_ssts: vec![InputLevel {
@@ -709,7 +697,18 @@ mod tests {
 
         assert!(task.contains_range_tombstone());
         assert!(task.contains_split_sst());
-        assert!(task.should_use_block_based_filter());
+    }
+
+    #[test]
+    fn test_xor16_threshold() {
+        assert!(!crate::filter_utils::is_kv_count_too_large_for_xor16(
+            10,
+            Some(10)
+        ));
+        assert!(crate::filter_utils::is_kv_count_too_large_for_xor16(
+            11,
+            Some(10)
+        ));
     }
 
     #[test]

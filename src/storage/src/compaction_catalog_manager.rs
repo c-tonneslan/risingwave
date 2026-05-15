@@ -63,6 +63,16 @@ impl FilterKeyExtractorImpl {
             FilterKeyExtractorImpl::Schema(SchemaFilterKeyExtractor::new(table_catalog))
         }
     }
+
+    pub fn may_have_filter_key(&self, table_id: TableId) -> bool {
+        match self {
+            FilterKeyExtractorImpl::Dummy(_) => false,
+            FilterKeyExtractorImpl::Schema(_)
+            | FilterKeyExtractorImpl::FullKey(_)
+            | FilterKeyExtractorImpl::FixedLength(_) => true,
+            FilterKeyExtractorImpl::Multi(inner) => inner.may_have_filter_key(table_id),
+        }
+    }
 }
 
 macro_rules! impl_filter_key_extractor {
@@ -208,6 +218,12 @@ impl MultiFilterKeyExtractor {
 
     pub fn get_existing_table_ids(&self) -> HashSet<TableId> {
         self.id_to_filter_key_extractor.keys().cloned().collect()
+    }
+
+    pub fn may_have_filter_key(&self, table_id: TableId) -> bool {
+        self.id_to_filter_key_extractor
+            .get(&table_id)
+            .is_none_or(|extractor| extractor.may_have_filter_key(table_id))
     }
 }
 
@@ -501,6 +517,11 @@ impl CompactionCatalogAgent {
 impl CompactionCatalogAgent {
     pub fn extract<'a>(&self, user_key: &'a [u8]) -> &'a [u8] {
         self.filter_key_extractor_manager.extract(user_key)
+    }
+
+    pub fn may_have_filter_key(&self, table_id: StateTableId) -> bool {
+        self.filter_key_extractor_manager
+            .may_have_filter_key(table_id)
     }
 
     pub fn vnode_count(&self, table_id: StateTableId) -> usize {
@@ -875,6 +896,7 @@ mod tests {
         let full_key = [&table_prefix, vnode_prefix, &row_bytes].concat();
 
         assert!(extractor.extract(&full_key).is_empty());
+        assert!(!extractor.may_have_filter_key(1.into()));
     }
 
     #[test]
@@ -903,6 +925,9 @@ mod tests {
         let full_key = [&table_prefix, vnode_prefix, &row_bytes].concat();
         let output_key = schema_filter_key_extractor.extract(&full_key);
         assert_eq!(1 + mem::size_of::<i64>(), output_key.len());
+
+        let extractor = FilterKeyExtractorImpl::from_table(&prost_table);
+        assert!(extractor.may_have_filter_key(1.into()));
     }
 
     #[test]
